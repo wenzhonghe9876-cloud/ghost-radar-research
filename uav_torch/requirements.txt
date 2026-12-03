@@ -1,0 +1,2 @@
+# Keep the existing torch==2.7.0+cu128 environment. No implicit torch upgrades.
+h5py>=3.10,<4

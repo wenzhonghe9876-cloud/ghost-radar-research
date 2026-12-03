@@ -1,0 +1,78 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+
+# IDE/local
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+
+# Private data, model weights, caches, experiment outputs
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.h5
+*.hdf5
+*.npy
+*.npz
+runs/
+outputs/
+checkpoints/
+data/private/
+cache/
+*_cache/
+
+# Logs / local machine metadata
+*.log
+.DS_Store
+Thumbs.db
+
+ # Exclude all demo and sample materials
+**/examples/
+**/example_data/
+**/demo/
+**/demos/
+**/demo_data/
+**/visualization_demo/
+**/samples/
+**/sample_data/
+
+# Exclude datasets and experiment artifacts
+**/data/
+**/datasets/
+**/runs/
+**/outputs/
+**/results/
+**/checkpoints/
+**/metrics/
+**/figures/
+**/logs/
+
+# Strict source-only repository
+*.json
+*.csv
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.html
+*.mat
+*.pkl
+*.pickle
+*.parquet
+*.bin
+*.dat
+**/figures/
+**/visualization_demo/
+**/legacy_results/
+**/*training_log*
+**/*test_results*
+.vscode/settings.json
