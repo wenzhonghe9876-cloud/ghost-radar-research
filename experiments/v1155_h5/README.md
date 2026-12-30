@@ -7,6 +7,7 @@
 | 文件 | 作用 |
 | :--- | :--- |
 | `VALIDATION_RUNBOOK.md` | 详细服务器运行手册（版本选择、数据集准备、`tmux` 命令、输出速查与排错） |
+| `BASELINES_AND_DATA_SPEC.md` | 物理建模、`v1131_if` 数据集全字段明细与 16 条基线/消融 + 4 组压力测试逐条技术说明 |
 | `h5_adapter.py` | 只读 `manifest.json` + HDF5 分片适配器，直读 `metadata['planes']`，按 `group_id` 零泄漏划分 `val_select / val_cal / val_dev` |
 | `baselines_h5.py` | 对齐 12 维 HDF5 点云的全基线实现（`B1–B7` 统一 `front51`、`B7_MapRule`、`Mean`、`Gate53`、`Gate54`、5 组独立重训消融、4 组压力测试、多进程特征提取与断点权重加载） |
 | `metrics_h5.py` | 流式 $O(N)$ 评测、利用 `labels[...,0]` 拆分鬼影/杂波误报、断轨/重识别/最长失跟时长、等召回 PR 曲线与序列级 Bootstrap 95% 置信区间 |
