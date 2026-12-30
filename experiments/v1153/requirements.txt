@@ -1,0 +1,5 @@
+torch>=2.6
+numpy
+scipy
+h5py
+matplotlib
