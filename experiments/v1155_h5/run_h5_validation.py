@@ -379,19 +379,21 @@ def _infer_episode_from_ctx(
         preds[name] = run_residual_episode(preds["B1"], name, models[name])
 
     b7_front = extract_b7_frontend_episode(obs, frontend=frontend)
-    preds["B7"] = run_b7_from_frontend(b7_front, mix_net, alpha=alpha)
-    preds["B7_MapRule"] = run_b7_map_rule_episode(obs, preds["B7"], mirror_cut=mirror_rule_cut)
+    # Keep frozen B7 / Mean / Gate53 strictly at V11.5.4 reference Continuity(0.65)
+    preds["B7"] = run_b7_from_frontend(b7_front, mix_net, alpha=0.65)
+    b7_for_gate = preds["B7"] if abs(alpha - 0.65) < 1e-9 else run_b7_from_frontend(b7_front, mix_net, alpha=alpha)
+    preds["B7_MapRule"] = run_b7_map_rule_episode(obs, b7_for_gate, mirror_cut=mirror_rule_cut)
     preds["Mean"] = run_gate53_episode(preds["B1"], preds["B7"], None)
     preds["Gate53"] = run_gate53_episode(preds["B1"], preds["B7"], gate53_net)
 
-    packs_54 = extract_gate54_packs_episode(obs, preds["B7"], std_override=std_override)
-    preds["Gate54"] = [apply_gate54_frame(r, p, gate54_net, cut) for r, p in zip(preds["B7"], packs_54)]
+    packs_54 = extract_gate54_packs_episode(obs, b7_for_gate, std_override=std_override)
+    preds["Gate54"] = [apply_gate54_frame(r, p, gate54_net, cut) for r, p in zip(b7_for_gate, packs_54)]
 
     for m_name in retrain_modes:
         spec = GATE54_MODES[m_name]
         packs_m = extract_gate54_packs_episode(
             obs,
-            preds["B7"],
+            b7_for_gate,
             std_override=std_override,
             use_ekf=bool(spec["use_ekf"]),
             use_map_trigger=bool(spec["use_map_trigger"]),
@@ -406,7 +408,7 @@ def _infer_episode_from_ctx(
                 zero_cols=spec["zero_cols"],
                 zero_ekf_delta=bool(spec["zero_ekf_delta"]),
             )
-            for r, p in zip(preds["B7"], packs_m)
+            for r, p in zip(b7_for_gate, packs_m)
         ]
 
     stress_preds: Dict[str, List[Dict[str, object]]] = {}
@@ -420,7 +422,7 @@ def _infer_episode_from_ctx(
         for s_name, sc in stress_cfgs.items():
             s_packs = extract_gate54_packs_episode(
                 obs,
-                preds["B7"],
+                b7_for_gate,
                 std_override=std_override,
                 use_ekf=sc["use_ekf"],
                 use_map_trigger=sc["use_map_trigger"],
@@ -430,7 +432,7 @@ def _infer_episode_from_ctx(
             )
             stress_preds[s_name] = [
                 apply_gate54_frame(r, p, gate54_net, cut, zero_cols=sc["zc"], zero_ekf_delta=sc["zed"])
-                for r, p in zip(preds["B7"], s_packs)
+                for r, p in zip(b7_for_gate, s_packs)
             ]
     return entry, preds, stress_preds
 
@@ -730,6 +732,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             std_override=std_override,
             epochs=args.gate53_epochs,
             seed=args.seed,
+            workers=args.workers,
         )
         torch.save(gate53_net.state_dict(), ckpt_dir / "gate53.pt")
 

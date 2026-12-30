@@ -802,6 +802,36 @@ def train_residual_models(
     return models, metrics
 
 
+def _gate53_sample_worker(
+    task: Tuple[Path, Dict[str, object], Dict[str, torch.Tensor], str, Optional[Tuple[float, float, float, float]]],
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    torch.set_num_threads(1)
+    root, entry, mix_state, frontend, std_override = task
+    mix_net = Mix()
+    mix_net.load_state_dict(mix_state)
+    mix_net.eval()
+
+    obs, gt = load_episode(root, entry, load_labels=False)
+    b1_seq = run_ekf_episode(obs, std_override=std_override)
+    b7_front = extract_b7_frontend_episode(obs, frontend=frontend)
+    b7_seq = run_b7_from_frontend(b7_front, mix_net, alpha=0.65)
+
+    ds_list: List[np.ndarray] = []
+    xs_list: List[np.ndarray] = []
+    ys_list: List[np.ndarray] = []
+    for a, b, truth_t in zip(b1_seq, b7_seq, gt.truth_frames):
+        pred_b = xyz(b["pred"])
+        _, _, _, _, _, _, _, p2t = match_frame(truth_t, pred_b, c=5.0, tau=2.0)
+        for j, d, f in links(a, b):
+            if j in p2t:
+                ds_list.append(d.astype(np.float32))
+                xs_list.append(np.asarray(f, dtype=np.float32))
+                ys_list.append((truth_t[p2t[j]] - pred_b[j]).astype(np.float32))
+    if not xs_list:
+        return None
+    return np.stack(ds_list), np.stack(xs_list), np.stack(ys_list)
+
+
 def train_gate53(
     root: Path,
     cal_entries: Sequence[Dict[str, object]],
@@ -810,34 +840,26 @@ def train_gate53(
     std_override: Optional[Tuple[float, float, float, float]] = B1_STD,
     epochs: int = 150,
     seed: int = 53,
+    workers: int = 1,
 ) -> nn.Module:
     """Calibrate legacy Gate53 (6-feature EKF fusion weight) on val_cal."""
-    ds_list: List[np.ndarray] = []
-    xs_list: List[np.ndarray] = []
-    ys_list: List[np.ndarray] = []
+    mix_state = {k: v.detach().cpu() for k, v in mix_net.state_dict().items()}
+    tasks = [(root, entry, mix_state, frontend, std_override) for entry in cal_entries]
+    if workers > 1 and len(tasks) > 1:
+        with Pool(processes=min(workers, len(tasks))) as pool:
+            results = pool.map(_gate53_sample_worker, tasks)
+    else:
+        results = [_gate53_sample_worker(t) for t in tasks]
 
-    for entry in cal_entries:
-        obs, gt = load_episode(root, entry, load_labels=False)
-        b1_seq = run_ekf_episode(obs, std_override=std_override)
-        b7_front = extract_b7_frontend_episode(obs, frontend=frontend)
-        b7_seq = run_b7_from_frontend(b7_front, mix_net, alpha=0.65)
-        for a, b, truth_t in zip(b1_seq, b7_seq, gt.truth_frames):
-            pred_b = xyz(b["pred"])
-            _, _, _, _, _, _, _, p2t = match_frame(truth_t, pred_b, c=5.0, tau=2.0)
-            for j, d, f in links(a, b):
-                if j in p2t:
-                    ds_list.append(d.astype(np.float32))
-                    xs_list.append(np.asarray(f, dtype=np.float32))
-                    ys_list.append((truth_t[p2t[j]] - pred_b[j]).astype(np.float32))
-
+    valid = [r for r in results if r is not None]
     torch.manual_seed(seed)
     net = make_gate53_net()
-    if not xs_list:
+    if not valid:
         return net.eval()
 
-    d_t = torch.from_numpy(np.stack(ds_list))
-    x_t = torch.from_numpy(np.stack(xs_list))
-    y_t = torch.from_numpy(np.stack(ys_list))
+    d_t = torch.from_numpy(np.concatenate([r[0] for r in valid], axis=0))
+    x_t = torch.from_numpy(np.concatenate([r[1] for r in valid], axis=0))
+    y_t = torch.from_numpy(np.concatenate([r[2] for r in valid], axis=0))
     opt = torch.optim.AdamW(net.parameters(), lr=0.025)
     for _ in range(epochs):
         loss = (net(x_t) * d_t - y_t).square().mean()
@@ -1044,6 +1066,7 @@ def measure_live_latency(
         "B1": [],
         "B5": [],
         "B7": [],
+        "B7_MapRule": [],
         "Gate53": [],
         "Gate54": [],
     }
@@ -1111,6 +1134,14 @@ def measure_live_latency(
             t4 = time.perf_counter()
             b7_ms = (t4 - t3) * 1000.0
             timings["B7"].append(b7_ms)
+
+            # B7_MapRule (B7 + map geometry rule only)
+            t_mr0 = time.perf_counter()
+            P_b7 = xyz(b7_out["pred"])
+            if len(P_b7) > 0:
+                _ = geometry_safe(P_b7, obs.bs, obs.planes)
+            t_mr1 = time.perf_counter()
+            timings["B7_MapRule"].append(b7_ms + (t_mr1 - t_mr0) * 1000.0)
 
             # Gate53 (B1 + B7 + fuse)
             t5 = time.perf_counter()
