@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+from multiprocessing import Pool
 import sys
 import time
 from pathlib import Path
@@ -277,6 +278,68 @@ def shift_vertical_planes(planes: PlaneTuple, shift_m: float = 2.0) -> PlaneTupl
     return o2, n.copy(), u.copy(), v.copy(), e.copy()
 
 
+def run_b7_map_rule_episode(
+    obs: EpisodeObs,
+    b7_seq: Sequence[Dict[str, object]],
+    mirror_cut: float = 0.55,
+    block_cut: float = 0.50,
+    q_guard: float = 0.65,
+    map_shift_m: float = 0.0,
+) -> List[Dict[str, object]]:
+    """E2 equal-information non-neural rule baseline: applies the same map cues to B7 without Gate54 MLP.
+
+    Drops a B7 candidate if:
+      - below ground (z < 0), OR
+      - mirror_pair_score >= mirror_cut, OR
+      - ray_block_ratio >= block_cut AND reliability < q_guard.
+    Also emits a continuous rule confidence score in [0, 1] for equal-recall PR sweeps.
+    """
+    planes = shift_vertical_planes(obs.planes, map_shift_m) if map_shift_m != 0.0 else obs.planes
+    rows: List[Dict[str, object]] = []
+    for r in b7_seq:
+        P = xyz(r["pred"])
+        if len(P) == 0:
+            rows.append(
+                {
+                    "episode": r["episode"],
+                    "frame": r["frame"],
+                    "pred": [],
+                    "ids": [],
+                    "score": [],
+                    "all_pred": [],
+                    "all_scores": [],
+                    "ekf_active": 0.0,
+                }
+            )
+            continue
+        g = geometry_safe(P, obs.bs, planes)
+        q = np.asarray(r["reliability"], dtype=np.float64)
+        ray_block = g[:, 0]
+        mirror_score = g[:, 1]
+        below_ground = g[:, 2] > 0.5
+
+        reject = below_ground | (mirror_score >= mirror_cut) | ((ray_block >= block_cut) & (q < q_guard))
+        keep = ~reject
+        rule_score = np.clip(
+            q * (1.0 - below_ground.astype(np.float64)) * (1.0 - mirror_score) * (1.0 - 0.5 * ray_block),
+            0.0,
+            1.0,
+        )
+        rows.append(
+            {
+                "episode": r["episode"],
+                "frame": r["frame"],
+                "pred": P[keep].tolist(),
+                "ids": np.asarray(r["ids"])[keep].tolist(),
+                "score": rule_score[keep].tolist(),
+                "all_pred": P.tolist(),
+                "all_scores": rule_score.tolist(),
+                "ekf_active": 0.0,
+            }
+        )
+    return rows
+
+
 class ConditionalH5:
     """HDF5-aligned conditional EKF + temporal linear extrapolation + mirror/occlusion extractor."""
 
@@ -481,42 +544,60 @@ def _cap_arrays(
     return tuple(a[idx] for a in arrays)
 
 
+def _b7_sample_worker(task: Tuple[Path, Dict[str, object], str]) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    torch.set_num_threads(1)
+    root, entry, frontend = task
+    obs, gt = load_episode(root, entry, load_labels=False)
+    seq = extract_b7_frontend_episode(obs, frontend=frontend)
+    feats_list: List[np.ndarray] = []
+    tgts_list: List[np.ndarray] = []
+    labs_list: List[np.ndarray] = []
+    for r, truth_t in zip(seq, gt.truth_frames):
+        f = r["feat"]
+        if len(f) == 0:
+            continue
+        pred_t = xyz(r["pred"])
+        _, _, _, _, _, _, _, p2t = match_frame(truth_t, pred_t, c=5.0, tau=2.0)
+        y = np.zeros((len(f), 3), dtype=np.float32)
+        m = np.zeros(len(f), dtype=np.float32)
+        for j, gt_i in p2t.items():
+            y[j] = (truth_t[gt_i] - pred_t[j]).astype(np.float32)
+            m[j] = 1.0
+        feats_list.append(f.astype(np.float32, copy=False))
+        tgts_list.append(y)
+        labs_list.append(m)
+    if not feats_list:
+        return None
+    return (
+        np.concatenate(feats_list, axis=0),
+        np.concatenate(tgts_list, axis=0),
+        np.concatenate(labs_list, axis=0),
+    )
+
+
 def collect_b7_samples(
     root: Path,
     entries: Sequence[Dict[str, object]],
     frontend: str = "front51",
     max_samples: int = 300_000,
     seed: int = 54,
+    workers: int = 1,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Stream episodes from HDF5 and collect bounded (feat, target_delta, is_match) tensors for B7."""
-    feats_list: List[np.ndarray] = []
-    tgts_list: List[np.ndarray] = []
-    labs_list: List[np.ndarray] = []
+    tasks = [(root, entry, frontend) for entry in entries]
+    if workers > 1 and len(tasks) > 1:
+        with Pool(processes=min(workers, len(tasks))) as pool:
+            results = pool.map(_b7_sample_worker, tasks)
+    else:
+        results = [_b7_sample_worker(t) for t in tasks]
 
-    for entry in entries:
-        obs, gt = load_episode(root, entry, load_labels=False)
-        seq = extract_b7_frontend_episode(obs, frontend=frontend)
-        for r, truth_t in zip(seq, gt.truth_frames):
-            f = r["feat"]
-            if len(f) == 0:
-                continue
-            pred_t = xyz(r["pred"])
-            _, _, _, _, _, _, _, p2t = match_frame(truth_t, pred_t, c=5.0, tau=2.0)
-            y = np.zeros((len(f), 3), dtype=np.float32)
-            m = np.zeros(len(f), dtype=np.float32)
-            for j, gt_i in p2t.items():
-                y[j] = (truth_t[gt_i] - pred_t[j]).astype(np.float32)
-                m[j] = 1.0
-            feats_list.append(f.astype(np.float32, copy=False))
-            tgts_list.append(y)
-            labs_list.append(m)
-
-    if not feats_list:
+    valid = [r for r in results if r is not None]
+    if not valid:
         raise RuntimeError("No B7 training samples extracted; check dataset split!")
 
-    X = np.concatenate(feats_list, axis=0)
-    Y = np.concatenate(tgts_list, axis=0)
-    M = np.concatenate(labs_list, axis=0)
+    X = np.concatenate([r[0] for r in valid], axis=0)
+    Y = np.concatenate([r[1] for r in valid], axis=0)
+    M = np.concatenate([r[2] for r in valid], axis=0)
     X, Y, M = _cap_arrays((X, Y, M), max_samples=max_samples, seed=seed)
     return torch.from_numpy(X), torch.from_numpy(Y), torch.from_numpy(M)
 
@@ -530,10 +611,15 @@ def train_b7_mix(
     seed: int = 50,
     max_train_samples: int = 300_000,
     device: str = "cpu",
+    workers: int = 1,
 ) -> Tuple[Mix, Dict[str, float]]:
     """Train B7 Mix MLP using unified frontend (front51 by default)."""
-    x_tr, y_tr, m_tr = collect_b7_samples(root, train_entries, frontend=frontend, max_samples=max_train_samples, seed=seed)
-    x_va, y_va, m_va = collect_b7_samples(root, val_select_entries, frontend=frontend, max_samples=100_000, seed=seed + 1)
+    x_tr, y_tr, m_tr = collect_b7_samples(
+        root, train_entries, frontend=frontend, max_samples=max_train_samples, seed=seed, workers=workers
+    )
+    x_va, y_va, m_va = collect_b7_samples(
+        root, val_select_entries, frontend=frontend, max_samples=100_000, seed=seed + 1, workers=workers
+    )
 
     dev = torch.device(device)
     torch.manual_seed(seed)
@@ -579,50 +665,71 @@ def train_b7_mix(
     return net, {"train_samples": int(len(x_tr)), "val_samples": int(len(x_va)), "val_rmse": float(best_rmse)}
 
 
+def _residual_sample_worker(
+    task: Tuple[Path, Dict[str, object], Optional[Tuple[float, float, float, float]]],
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    torch.set_num_threads(1)
+    root, entry, std_override = task
+    obs, gt = load_episode(root, entry, load_labels=False)
+    b1_seq = run_ekf_episode(obs, std_override=std_override)
+    h10: Dict[int, object] = {}
+    h16: Dict[int, object] = {}
+    xs10: List[np.ndarray] = []
+    ys10: List[np.ndarray] = []
+    xs16: List[np.ndarray] = []
+    ys16: List[np.ndarray] = []
+    for r, truth_t in zip(b1_seq, gt.truth_frames):
+        f10 = res_step(r, h10)
+        f16 = res_window(r, h16)
+        if len(f10) == 0:
+            continue
+        pred_t = xyz(r["pred"])
+        _, _, _, _, _, _, _, p2t = match_frame(truth_t, pred_t, c=5.0, tau=2.0)
+        if not p2t:
+            continue
+        js = list(p2t.keys())
+        deltas = np.stack([(truth_t[p2t[j]] - pred_t[j]).astype(np.float32) for j in js], axis=0)
+        xs10.append(f10[js].numpy())
+        ys10.append(deltas)
+        xs16.append(f16[js].numpy())
+        ys16.append(deltas)
+    if not xs10:
+        return None
+    return (
+        np.concatenate(xs10, axis=0),
+        np.concatenate(ys10, axis=0),
+        np.concatenate(xs16, axis=0),
+        np.concatenate(ys16, axis=0),
+    )
+
+
 def collect_residual_samples(
     root: Path,
     entries: Sequence[Dict[str, object]],
     std_override: Optional[Tuple[float, float, float, float]] = B1_STD,
     max_samples: int = 300_000,
     seed: int = 53,
+    workers: int = 1,
 ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
     """Stream HDF5 episodes through B1 EKF and extract matched residual pairs for B3-B5 and B6."""
-    xs10: List[np.ndarray] = []
-    ys10: List[np.ndarray] = []
-    xs16: List[np.ndarray] = []
-    ys16: List[np.ndarray] = []
+    tasks = [(root, entry, std_override) for entry in entries]
+    if workers > 1 and len(tasks) > 1:
+        with Pool(processes=min(workers, len(tasks))) as pool:
+            results = pool.map(_residual_sample_worker, tasks)
+    else:
+        results = [_residual_sample_worker(t) for t in tasks]
 
-    for entry in entries:
-        obs, gt = load_episode(root, entry, load_labels=False)
-        b1_seq = run_ekf_episode(obs, std_override=std_override)
-        h10: Dict[int, object] = {}
-        h16: Dict[int, object] = {}
-        for r, truth_t in zip(b1_seq, gt.truth_frames):
-            f10 = res_step(r, h10)
-            f16 = res_window(r, h16)
-            if len(f10) == 0:
-                continue
-            pred_t = xyz(r["pred"])
-            _, _, _, _, _, _, _, p2t = match_frame(truth_t, pred_t, c=5.0, tau=2.0)
-            if not p2t:
-                continue
-            js = list(p2t.keys())
-            deltas = np.stack([(truth_t[p2t[j]] - pred_t[j]).astype(np.float32) for j in js], axis=0)
-            xs10.append(f10[js].numpy())
-            ys10.append(deltas)
-            xs16.append(f16[js].numpy())
-            ys16.append(deltas)
-
-    if not xs10:
+    valid = [r for r in results if r is not None]
+    if not valid:
         raise RuntimeError("No matched B1 residual training samples extracted!")
 
     X10, Y10 = _cap_arrays(
-        (np.concatenate(xs10, axis=0), np.concatenate(ys10, axis=0)),
+        (np.concatenate([r[0] for r in valid], axis=0), np.concatenate([r[1] for r in valid], axis=0)),
         max_samples=max_samples,
         seed=seed,
     )
     X16, Y16 = _cap_arrays(
-        (np.concatenate(xs16, axis=0), np.concatenate(ys16, axis=0)),
+        (np.concatenate([r[2] for r in valid], axis=0), np.concatenate([r[3] for r in valid], axis=0)),
         max_samples=max_samples,
         seed=seed,
     )
@@ -641,13 +748,14 @@ def train_residual_models(
     seed: int = 53,
     max_train_samples: int = 300_000,
     device: str = "cpu",
+    workers: int = 1,
 ) -> Tuple[Dict[str, object], Dict[str, float]]:
     """Train B3 (Ridge), B4 (GRU), B5 (CNN+LSTM), and B6 (Dual CNN+LSTM) on B1 tracks."""
     (x10_tr, y10_tr), (x16_tr, y16_tr) = collect_residual_samples(
-        root, train_entries, std_override=std_override, max_samples=max_train_samples, seed=seed
+        root, train_entries, std_override=std_override, max_samples=max_train_samples, seed=seed, workers=workers
     )
     (x10_va, y10_va), (x16_va, y16_va) = collect_residual_samples(
-        root, val_select_entries, std_override=std_override, max_samples=100_000, seed=seed + 1
+        root, val_select_entries, std_override=std_override, max_samples=100_000, seed=seed + 1, workers=workers
     )
 
     models: Dict[str, object] = {}
@@ -739,6 +847,61 @@ def train_gate53(
     return net.eval()
 
 
+def _gate54_sample_worker(
+    task: Tuple[Path, Dict[str, object], Dict[str, torch.Tensor], float, str, str, Optional[Tuple[float, float, float, float]]],
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    torch.set_num_threads(1)
+    root, entry, mix_state, alpha, mode_name, frontend, std_override = task
+    spec = GATE54_MODES[mode_name]
+    mix_net = Mix()
+    mix_net.load_state_dict(mix_state)
+    mix_net.eval()
+
+    obs, gt = load_episode(root, entry, load_labels=False)
+    b7_front = extract_b7_frontend_episode(obs, frontend=frontend)
+    b7_seq = run_b7_from_frontend(b7_front, mix_net, alpha=alpha)
+    packs = extract_gate54_packs_episode(
+        obs,
+        b7_seq,
+        std_override=std_override,
+        use_ekf=bool(spec["use_ekf"]),
+        use_map_trigger=bool(spec["use_map_trigger"]),
+        disable_map_feats=(mode_name == "Gate54_NoMap_retrain"),
+    )
+    feats_list: List[np.ndarray] = []
+    deltas_list: List[np.ndarray] = []
+    tgts_list: List[np.ndarray] = []
+    labs_list: List[np.ndarray] = []
+    for r, (fx, dx, _), truth_t in zip(b7_seq, packs, gt.truth_frames):
+        if len(fx) == 0:
+            continue
+        fx_m, dx_m = mask_gate54_pack(
+            fx,
+            dx,
+            zero_cols=spec["zero_cols"],
+            zero_ekf_delta=bool(spec["zero_ekf_delta"]),
+        )
+        pred_t = xyz(r["pred"])
+        _, _, _, _, _, _, _, p2t = match_frame(truth_t, pred_t, c=5.0, tau=2.0)
+        y = np.zeros((len(fx_m), 3), dtype=np.float32)
+        l = np.zeros(len(fx_m), dtype=np.float32)
+        for i, gt_i in p2t.items():
+            y[i] = (truth_t[gt_i] - pred_t[i]).astype(np.float32)
+            l[i] = 1.0
+        feats_list.append(fx_m)
+        deltas_list.append(dx_m)
+        tgts_list.append(y)
+        labs_list.append(l)
+    if not feats_list:
+        return None
+    return (
+        np.concatenate(feats_list, axis=0),
+        np.concatenate(deltas_list, axis=0),
+        np.concatenate(tgts_list, axis=0),
+        np.concatenate(labs_list, axis=0),
+    )
+
+
 def collect_gate54_samples(
     root: Path,
     entries: Sequence[Dict[str, object]],
@@ -749,56 +912,74 @@ def collect_gate54_samples(
     std_override: Optional[Tuple[float, float, float, float]] = B1_STD,
     max_samples: int = 300_000,
     seed: int = 54,
+    workers: int = 1,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Stream val_cal episodes to extract (feats, deltas, target_delta, is_match) for Gate54 or ablation."""
-    spec = GATE54_MODES[mode_name]
-    feats_list: List[np.ndarray] = []
-    deltas_list: List[np.ndarray] = []
-    tgts_list: List[np.ndarray] = []
-    labs_list: List[np.ndarray] = []
+    mix_state = {k: v.detach().cpu() for k, v in mix_net.state_dict().items()}
+    tasks = [(root, entry, mix_state, alpha, mode_name, frontend, std_override) for entry in entries]
+    if workers > 1 and len(tasks) > 1:
+        with Pool(processes=min(workers, len(tasks))) as pool:
+            results = pool.map(_gate54_sample_worker, tasks)
+    else:
+        results = [_gate54_sample_worker(t) for t in tasks]
 
-    for entry in entries:
-        obs, gt = load_episode(root, entry, load_labels=False)
-        b7_front = extract_b7_frontend_episode(obs, frontend=frontend)
-        b7_seq = run_b7_from_frontend(b7_front, mix_net, alpha=alpha)
-        packs = extract_gate54_packs_episode(
-            obs,
-            b7_seq,
-            std_override=std_override,
-            use_ekf=bool(spec["use_ekf"]),
-            use_map_trigger=bool(spec["use_map_trigger"]),
-            disable_map_feats=(mode_name == "Gate54_NoMap_retrain"),
-        )
-        for r, (fx, dx, _), truth_t in zip(b7_seq, packs, gt.truth_frames):
-            if len(fx) == 0:
-                continue
-            fx_m, dx_m = mask_gate54_pack(
-                fx,
-                dx,
-                zero_cols=spec["zero_cols"],
-                zero_ekf_delta=bool(spec["zero_ekf_delta"]),
-            )
-            pred_t = xyz(r["pred"])
-            _, _, _, _, _, _, _, p2t = match_frame(truth_t, pred_t, c=5.0, tau=2.0)
-            y = np.zeros((len(fx_m), 3), dtype=np.float32)
-            l = np.zeros(len(fx_m), dtype=np.float32)
-            for i, gt_i in p2t.items():
-                y[i] = (truth_t[gt_i] - pred_t[i]).astype(np.float32)
-                l[i] = 1.0
-            feats_list.append(fx_m)
-            deltas_list.append(dx_m)
-            tgts_list.append(y)
-            labs_list.append(l)
-
-    if not feats_list:
+    valid = [r for r in results if r is not None]
+    if not valid:
         raise RuntimeError(f"No calibration samples extracted for {mode_name}")
 
-    X = np.concatenate(feats_list, axis=0)
-    D = np.concatenate(deltas_list, axis=0)
-    Y = np.concatenate(tgts_list, axis=0)
-    L = np.concatenate(labs_list, axis=0)
+    X = np.concatenate([r[0] for r in valid], axis=0)
+    D = np.concatenate([r[1] for r in valid], axis=0)
+    Y = np.concatenate([r[2] for r in valid], axis=0)
+    L = np.concatenate([r[3] for r in valid], axis=0)
     X, D, Y, L = _cap_arrays((X, D, Y, L), max_samples=max_samples, seed=seed)
     return torch.from_numpy(X), torch.from_numpy(D), torch.from_numpy(Y), torch.from_numpy(L)
+
+
+def load_models_from_dir(
+    ckpt_dir: Path,
+    alpha: float,
+    load_retrained: bool = True,
+) -> Tuple[Dict[str, object], List[str]]:
+    """Load frozen checkpoints from a prior training run for resumable evaluation."""
+    ckpt_dir = Path(ckpt_dir)
+    models: Dict[str, object] = {}
+
+    mix = Mix()
+    mix.load_state_dict(torch.load(ckpt_dir / "b7_mix.pt", map_location="cpu", weights_only=True))
+    models["B7_mix"] = mix.eval()
+
+    models["B3"] = torch.load(ckpt_dir / "B3.pt", map_location="cpu", weights_only=True)
+    for name, cls in (("B4", GRUHead), ("B5", Head), ("B6", Dual)):
+        net = cls()
+        net.load_state_dict(torch.load(ckpt_dir / f"{name}.pt", map_location="cpu", weights_only=True))
+        models[name] = net.eval()
+
+    g53 = make_gate53_net()
+    g53.load_state_dict(torch.load(ckpt_dir / "gate53.pt", map_location="cpu", weights_only=True))
+    models["Gate53"] = g53.eval()
+
+    g54 = make_gate54_net()
+    g54_path = ckpt_dir / f"gate54_alpha{alpha}.pt"
+    if not g54_path.is_file():
+        candidates = sorted(ckpt_dir.glob("gate54_alpha*.pt"))
+        if not candidates:
+            raise FileNotFoundError(f"No gate54 checkpoint found in {ckpt_dir}")
+        g54_path = candidates[0]
+    g54.load_state_dict(torch.load(g54_path, map_location="cpu", weights_only=True))
+    models["Gate54"] = g54.eval()
+
+    retrain_modes: List[str] = []
+    if load_retrained:
+        for m_name in GATE54_MODES:
+            if m_name == "Gate54":
+                continue
+            p = ckpt_dir / f"{m_name}.pt"
+            if p.is_file():
+                net = make_gate54_net()
+                net.load_state_dict(torch.load(p, map_location="cpu", weights_only=True))
+                models[m_name] = net.eval()
+                retrain_modes.append(m_name)
+    return models, retrain_modes
 
 
 def fit_gate54_net(

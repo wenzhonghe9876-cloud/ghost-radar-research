@@ -1,16 +1,17 @@
 """End-to-end automated verification test for experiments/v1155_h5 on schema-authentic V11.3.1 HDF5 shards.
 
-Generates a temporary miniature V11.3.1 HDF5 dataset (using v11/full1131.py's exact Flight, Config,
-generate_chunk, save_shard, and make_manifest), then verifies:
-  1. Read-only HDF5 binding and zero group_id leakage across train/val_select/val_cal/val_dev/test/ood.
-  2. Exact bit-level match between HDF5 metadata planes and Flight(j) reflector geometry.
-  3. Safe 12-dim HDF5 point cloud handling across B1-B7, Mean, Gate53, Gate54, retrained ablations, & stress.
-  4. Zero ground-truth leakage: perturbing EpisodeGT produces 0.0 difference in inference predictions.
-  5. Complete CSV export + frame-by-frame multi-baseline, multi-metric line plot generation.
+Verifies:
+  1. E1 read-only dataset audit (--audit-only) produces clean dataset_audit.json & stratum CSV.
+  2. Read-only HDF5 binding, zero group_id leakage across all 6 roles, metadata plane parity, & zero GT leakage.
+  3. Multiprocessing (--workers 2) training + frozen evaluation across ALL 16 baselines/ablations
+     (B1-B7, B7_MapRule, Mean, Gate53, Gate54, 5 retrained ablations) + 4 counterfactual stress tests + latency.
+  4. Resumable evaluation (--ckpt-dir) reproduces bit-identical metrics without retraining.
+  5. Multi-seed aggregation (aggregate_seeds.py) + all frame-by-frame line plots (plot_h5_frames.py).
 """
 
 from __future__ import annotations
 
+import csv
 import json
 import sys
 import tempfile
@@ -32,28 +33,21 @@ import full1131  # noqa: E402
 from config import Config  # noqa: E402
 from dataset_torch import atomic_json, make_manifest  # noqa: E402
 
-from baselines_h5 import (  # noqa: E402
-    B1_STD,
-    apply_gate54_frame,
-    extract_b7_frontend_episode,
-    extract_gate54_packs_episode,
-    run_b7_from_frontend,
-    run_ekf_episode,
-)
+from aggregate_seeds import aggregate_runs  # noqa: E402
+from baselines_h5 import B1_STD, run_ekf_episode  # noqa: E402
 from h5_adapter import EpisodeGT, bind_manifest, load_episode, partition_val_episodes  # noqa: E402
 from run_h5_validation import main as run_pipeline  # noqa: E402
 
 
 def build_mini_v1131_dataset(root: Path, frames: int = 24) -> Path:
-    """Synthesize a miniature 100% schema-authentic V11.3.1 HDF5 dataset (20 episodes across all splits/envs)."""
+    """Synthesize a miniature 100% schema-authentic V11.3.1 HDF5 dataset (30 episodes across all splits/envs)."""
     cfg = Config(mode="rd", micro_doppler=False, sensor_tile=8, path_tile=4, max_paths=12)
     envs = ["direct", "ground", "wall", "building", "mixed"]
     jobs = []
     eid = 0
-    # 5 train, 15 val (3 per env -> 1 val_select, 1 val_cal, 1 val_dev per env), 5 test, 5 ood
     split_specs = [
         ("train", 5),
-        ("val", 15),
+        ("val", 15),  # 3 per env -> 1 val_select, 1 val_cal, 1 val_dev per env
         ("test", 5),
         ("ood", 5),
     ]
@@ -82,11 +76,9 @@ def build_mini_v1131_dataset(root: Path, frames: int = 24) -> Path:
         root / "plan.json",
         dict(config=cfg.to_dict(), implementation_hash="unit_test", seed=777, config_hash=tag, jobs=jobs),
     )
-    entries = []
     for j in jobs:
         entry = full1131.make_episode(root, j, cfg, "cpu", chunk=8, tag=tag)
         atomic_json(root / f"ready/{j['episode_id']:06d}.json", entry)
-        entries.append(entry)
 
     man = make_manifest(root, require_complete=True)
     atomic_json(root / "manifest.json", man)
@@ -105,10 +97,9 @@ def verify_planes_and_zero_gt_leakage(data_root: Path) -> None:
     cfg = Config(mode="rd", micro_doppler=False, sensor_tile=8, path_tile=4, max_paths=12)
     for entry in man["episodes"][:5]:
         obs, gt = load_episode(data_root, entry, load_labels=True, load_rd=True)
-        assert obs.point_cloud.shape[-1] == 12, f"Expected 12-dim HDF5 point cloud, got {obs.point_cloud.shape}"
+        assert obs.point_cloud.shape[-1] == 12
         assert obs.bs.ndim == 2 and obs.bs.shape[1] == 3
 
-        # 1) Verify HDF5 metadata planes match Flight(j) geometry exactly
         scene = full1131.Flight(entry, cfg, "cpu")
         ref_planes = tuple(
             getattr(scene, "plane_" + k).numpy().astype(np.float64)
@@ -117,7 +108,6 @@ def verify_planes_and_zero_gt_leakage(data_root: Path) -> None:
         for a, b in zip(obs.planes, ref_planes):
             np.testing.assert_allclose(a, b, atol=1e-6)
 
-        # 2) Verify zero GT leakage: EpisodeObs alone produces identical B1 & B7 outputs
         b1_a = run_ekf_episode(obs, std_override=B1_STD)
         _ = EpisodeGT(
             episode_id=gt.episode_id,
@@ -136,7 +126,17 @@ def verify_planes_and_zero_gt_leakage(data_root: Path) -> None:
     print("PASS: manifest binding, zero group leakage, metadata plane parity, and zero GT leakage", flush=True)
 
 
-def verify_end_to_end_pipeline(data_root: Path, out_dir: Path) -> None:
+def verify_end_to_end_pipeline(data_root: Path, base_out: Path) -> None:
+    # 1. E1 Audit-only check
+    audit_dir = base_out / "e1_audit"
+    run_pipeline(["--data", str(data_root), "--out", str(audit_dir), "--audit-only", "--audit-sample", "10"])
+    audit_json = json.loads((audit_dir / "dataset_audit.json").read_text(encoding="utf-8"))
+    assert audit_json["group_overlaps"] == {} and audit_json["corrupted_episodes"] == []
+    assert (audit_dir / "dataset_audit_stratum.csv").is_file()
+    print("PASS: E1 read-only dataset audit verified", flush=True)
+
+    # 2. Full pipeline with multiprocessing (--workers 2) + plotting
+    out_dir = base_out / "run_s54"
     run_pipeline(
         [
             "--data",
@@ -145,6 +145,8 @@ def verify_end_to_end_pipeline(data_root: Path, out_dir: Path) -> None:
             str(out_dir),
             "--splits",
             "test,ood",
+            "--workers",
+            "2",
             "--b7-epochs",
             "3",
             "--res-epochs",
@@ -163,11 +165,11 @@ def verify_end_to_end_pipeline(data_root: Path, out_dir: Path) -> None:
         ]
     )
 
-    # Assert every expected CSV and key frame-by-frame plot exists and is non-empty
     expected_files = [
         "run_metadata.json",
         "choice_h5.json",
         "tune_dev.csv",
+        "tune_map_rule_dev.csv",
         "scores_test.csv",
         "frames_test.csv",
         "env_test.csv",
@@ -198,31 +200,64 @@ def verify_end_to_end_pipeline(data_root: Path, out_dir: Path) -> None:
         assert p.is_file() and p.stat().st_size > 0, f"Missing or empty output: {p}"
 
     meta = json.loads((out_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    required_methods = {
+        "B1",
+        "B2",
+        "B3",
+        "B4",
+        "B5",
+        "B6",
+        "B7",
+        "B7_MapRule",
+        "Mean",
+        "Gate53",
+        "Gate54",
+        "Gate54_NoEKF_retrain",
+        "Gate54_NoMap_retrain",
+        "Gate54_HeightOnly_retrain",
+        "Gate54_BlockOnly_retrain",
+        "Gate54_MirrorOnly_retrain",
+    }
     for sp in ("test", "ood"):
         methods = set(meta["split_reports"][sp]["methods"])
-        required_methods = {
-            "B1",
-            "B2",
-            "B3",
-            "B4",
-            "B5",
-            "B6",
-            "B7",
-            "Mean",
-            "Gate53",
-            "Gate54",
-            "Gate54_NoEKF_retrain",
-            "Gate54_NoMap_retrain",
-            "Gate54_HeightOnly_retrain",
-            "Gate54_BlockOnly_retrain",
-            "Gate54_MirrorOnly_retrain",
-        }
         assert required_methods.issubset(methods), f"Missing methods in {sp}: {required_methods - methods}"
         gate54_f1 = meta["split_reports"][sp]["summary"]["Gate54"]["F1"]
+        rule_f1 = meta["split_reports"][sp]["summary"]["B7_MapRule"]["F1"]
         b7_f1 = meta["split_reports"][sp]["summary"]["B7"]["F1"]
-        assert gate54_f1 != "" and float(gate54_f1) > 0.3, f"Gate54 degenerate F1 on {sp}: {gate54_f1}"
-        assert b7_f1 != "" and float(b7_f1) > 0.3, f"B7 degenerate F1 on {sp}: {b7_f1}"
-    print("PASS: full end-to-end HDF5 pipeline + all CSVs + all frame-by-frame line plots verified!", flush=True)
+        assert float(gate54_f1) > 0.3 and float(rule_f1) > 0.3 and float(b7_f1) > 0.3
+
+    # 3. Verify resumable --ckpt-dir evaluation matches --workers 2 run bit-for-bit
+    resume_dir = base_out / "run_resume"
+    run_pipeline(
+        [
+            "--data",
+            str(data_root),
+            "--out",
+            str(resume_dir),
+            "--ckpt-dir",
+            str(out_dir),
+            "--splits",
+            "test",
+            "--workers",
+            "1",
+            "--n-boot",
+            "200",
+            "--no-run-latency",
+        ]
+    )
+    orig_rows = {r["method"]: r for r in csv.DictReader((out_dir / "scores_test.csv").open(encoding="utf-8"))}
+    res_rows = {r["method"]: r for r in csv.DictReader((resume_dir / "scores_test.csv").open(encoding="utf-8"))}
+    assert set(orig_rows) == set(res_rows)
+    for m in orig_rows:
+        np.testing.assert_allclose(float(orig_rows[m]["rms_gospa"]), float(res_rows[m]["rms_gospa"]), atol=1e-9)
+        np.testing.assert_allclose(float(orig_rows[m]["F1"]), float(res_rows[m]["F1"]), atol=1e-9)
+    print("PASS: multiprocessing (--workers 2) and resumable (--ckpt-dir) parity verified!", flush=True)
+
+    # 4. Verify multi-seed aggregator
+    agg_dir = base_out / "multiseed_summary"
+    written = aggregate_runs([out_dir, resume_dir], agg_dir, splits=["test"])
+    assert len(written) >= 4
+    print("PASS: full end-to-end HDF5 pipeline + E1 audit + resume + multiseed + all plots verified!", flush=True)
 
 
 if __name__ == "__main__":
@@ -232,10 +267,10 @@ if __name__ == "__main__":
         keep_dir.mkdir(parents=True, exist_ok=True)
         data_dir = build_mini_v1131_dataset(keep_dir / "mini_v1131", frames=24)
         verify_planes_and_zero_gt_leakage(data_dir)
-        verify_end_to_end_pipeline(data_dir, keep_dir / "run_out")
+        verify_end_to_end_pipeline(data_dir, keep_dir)
     else:
         with tempfile.TemporaryDirectory(prefix="v1155_h5_test_") as tmp:
             tmp_path = Path(tmp)
             data_dir = build_mini_v1131_dataset(tmp_path / "mini_v1131", frames=24)
             verify_planes_and_zero_gt_leakage(data_dir)
-            verify_end_to_end_pipeline(data_dir, tmp_path / "run_out")
+            verify_end_to_end_pipeline(data_dir, tmp_path)

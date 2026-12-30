@@ -83,6 +83,7 @@ METHOD_STYLES: Dict[str, Tuple[str, str, float]] = {
     "B5": ("#d65f2b", "--", 1.8),
     "B6": ("#9c4d97", ":", 1.7),
     "B7": ("#1565c0", "-", 2.2),
+    "B7_MapRule": ("#00838f", "-.", 2.0),
     "Mean": ("#6d7f8f", "-.", 1.5),
     "Gate53": ("#e07b24", "--", 1.9),
     "Gate54": ("#00796b", "-", 2.4),
@@ -101,6 +102,7 @@ METHOD_STYLES: Dict[str, Tuple[str, str, float]] = {
 }
 
 DISPLAY_NAMES: Dict[str, str] = {
+    "B7_MapRule": "B7+地图规则",
     "Gate54_NoEKF_retrain": "NoEKF(重训)",
     "Gate54_NoMap_retrain": "NoMap(重训)",
     "Gate54_HeightOnly_retrain": "仅高度(重训)",
@@ -109,6 +111,7 @@ DISPLAY_NAMES: Dict[str, str] = {
 }
 
 DISPLAY_NAMES_EN: Dict[str, str] = {
+    "B7_MapRule": "B7+MapRule",
     "Gate54_NoEKF_retrain": "NoEKF (retrain)",
     "Gate54_NoMap_retrain": "NoMap (retrain)",
     "Gate54_HeightOnly_retrain": "HeightOnly (retrain)",
@@ -244,7 +247,7 @@ def plot_core_grid(
     groups = [
         [m for m in ("B1", "B2", "B3") if m in available],
         [m for m in ("B4", "B5", "B6") if m in available],
-        [m for m in ("B7", "Mean", "Gate53", "Gate54", "Gate") if m in available],
+        [m for m in ("B7", "B7_MapRule", "Gate53", "Gate54", "Gate") if m in available],
     ]
     groups = [g for g in groups if g]
     if not groups:
@@ -299,7 +302,11 @@ def plot_all_baselines_overlay(
     save_pdf: bool,
 ) -> Optional[Path]:
     available = {r["method"] for r in rows}
-    methods = [m for m in ("B1", "B2", "B3", "B4", "B5", "B6", "B7", "Mean", "Gate53", "Gate54") if m in available]
+    methods = [
+        m
+        for m in ("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B7_MapRule", "Mean", "Gate53", "Gate54")
+        if m in available
+    ]
     if not methods:
         methods = sorted(available)
 
@@ -372,7 +379,7 @@ def plot_gospa_and_fp_decomp(
     available = {r["method"] for r in rows}
     methods = [
         m
-        for m in ("B1", "B5", "B7", "Gate53", "Gate54", "Gate54_NoEKF_retrain", "Gate54_NoMap_retrain")
+        for m in ("B1", "B5", "B7", "B7_MapRule", "Gate53", "Gate54", "Gate54_NoEKF_retrain", "Gate54_NoMap_retrain")
         if m in available
     ]
     if not methods:
@@ -485,7 +492,7 @@ def plot_by_environment(
         return []
     envs = sorted({r["environment"] for r in env_frame_rows})
     available = {r["method"] for r in env_frame_rows}
-    methods = [m for m in ("B1", "B5", "B7", "Gate53", "Gate54", "Gate54_NoEKF_retrain") if m in available]
+    methods = [m for m in ("B1", "B5", "B7", "B7_MapRule", "Gate53", "Gate54", "Gate54_NoEKF_retrain") if m in available]
     if not methods or not envs:
         return []
 
@@ -568,6 +575,7 @@ def plot_standalone_per_metric(
             "B5",
             "B6",
             "B7",
+            "B7_MapRule",
             "Mean",
             "Gate53",
             "Gate54",
@@ -675,6 +683,7 @@ def generate_all_plots(
                 rows,
                 [
                     "B7",
+                    "B7_MapRule",
                     "Gate54",
                     "Gate54_NoEKF_retrain",
                     "Gate54_NoMap_retrain",
